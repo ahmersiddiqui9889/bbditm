@@ -181,6 +181,7 @@ The application can be deployed to any platform that supports Next.js:
 - AWS Amplify
 - Railway
 - DigitalOcean App Platform
+- Vercel
 
 ## 🔒 Environment Variables
 
