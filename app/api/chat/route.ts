@@ -273,6 +273,38 @@ You MUST return ONLY a JSON object. Do not include any other text, conversationa
   "overall_summary": "<String: A comprehensive summary of the analysis with key takeaways and actionable next steps>"
 }`
 
+
+// Simple delay helper for backoff
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Retry wrapper to handle transient rate limits (HTTP 429) from Gemini
+async function sendMessageWithRetry<T extends { sendMessage: (parts: any) => Promise<any> }>(
+  chat: T,
+  parts: Array<{ text: string } | FileDataPart>,
+  options: { retries?: number; backoffMs?: number } = {}
+) {
+  const { retries = 1, backoffMs = 15000 } = options
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await chat.sendMessage(parts)
+    } catch (err: any) {
+      const status = err?.status || err?.response?.status
+      const isRateLimit =
+        status === 429 || (typeof err?.message === "string" && err.message.includes("429"))
+
+      if (isRateLimit && attempt < retries) {
+        const wait = backoffMs * (attempt + 1)
+        console.warn(`Gemini rate limited (attempt ${attempt + 1}/${retries + 1}). Retrying in ${wait}ms`)
+        await sleep(wait)
+        continue
+      }
+
+      throw err
+    }
+  }
+}
+
 export async function POST(request: NextRequest) {
   try {
     const formData = await request.formData()
@@ -284,6 +316,116 @@ export async function POST(request: NextRequest) {
     const fileUri = formData.get("fileUri") as string | null // Resume file URI for analysis
     const fileMimeType = formData.get("fileMimeType") as string | null // Resume file MIME type for analysis
     const action = formData.get("action") as string | null // "submit_skill_answer", "get_next_question", or "analyze_skills"
+    const awaitingInterviewConfirmation = formData.get("awaitingInterviewConfirmation") as string | null // Flag to check if we're waiting for interview confirmation
+
+    // Handle interview confirmation response (before other handlers)
+    if (awaitingInterviewConfirmation === "true" && message) {
+      const normalizedMessage = message.trim().toLowerCase()
+      
+      // Check if user wants to continue (yes)
+      if (normalizedMessage === "yes" || normalizedMessage === "y") {
+        // Check if fileUri is available
+        if (!fileUri) {
+          return NextResponse.json(
+            { error: "File URI is missing. Please upload your resume again." },
+            { status: 400 }
+          )
+        }
+
+        try {
+          // Extract skills from resume
+          const skillsModel = genAI.getGenerativeModel({ model: "gemini-2.0-flash-lite" })
+          const skillsChat = skillsModel.startChat({
+            history: [
+              {
+                role: "user",
+                parts: [{ text: skillsExtractionPrompt }],
+              },
+              {
+                role: "model",
+                parts: [
+                  {
+                    text: "I understand. I will extract all skills from the resume and generate high-level assessment questions for each skill. I will return only valid JSON.",
+                  },
+                ],
+              },
+            ],
+          })
+
+          const fileDataPart: FileDataPart = {
+            fileData: {
+              mimeType: fileMimeType || "text/plain",
+              fileUri: fileUri,
+            },
+          }
+
+          const skillsParts: Array<{ text: string } | FileDataPart> = [fileDataPart]
+          const skillsResult = await sendMessageWithRetry(skillsChat, skillsParts)
+          const skillsResponse = skillsResult.response.text()
+
+          const skillsJsonString = extractJSON(skillsResponse)
+          if (!skillsJsonString) {
+            throw new Error("Failed to extract JSON from skills response")
+          }
+
+          const skillsData = JSON.parse(skillsJsonString)
+          console.log("Skills data extracted:", JSON.stringify(skillsData, null, 2))
+
+          if (!skillsData.skills || typeof skillsData.skills !== "object") {
+            throw new Error("Invalid skills structure returned from API")
+          }
+
+          const skills = skillsData.skills
+          const skillNames = Object.keys(skills)
+          console.log(`\n=== Extracted ${skillNames.length} skills with questions ===`)
+          skillNames.forEach((skillName) => {
+            console.log(`\n[${skillName}]`)
+            console.log(`Question: ${skills[skillName].question}`)
+            console.log(`Answer: ${skills[skillName].answer || "(empty - waiting for user input)"}`)
+          })
+          console.log("\n=== Skills ready for user Q&A ===\n")
+
+          const skillCount = Object.keys(skills).length
+          const unansweredSkills = Object.entries(skills)
+            .filter(([_, skill]: [string, any]) => !skill.answer || skill.answer.trim() === "")
+            .map(([name, skill]: [string, any]) => ({ name, question: skill.question }))
+
+          const nextQuestion = unansweredSkills[0]
+
+          return NextResponse.json({
+            response: `Great! Let's begin the skill assessment.\n\nWe've identified **${skillCount} skill(s)** in your resume. I'll now ask you a few questions about each skill to better understand your experience.\n\n**Question 1 of ${skillCount}:**\n\n**${nextQuestion.name}**\n${nextQuestion.question}\n\nPlease provide your answer:`,
+            skills: skills,
+            hasSkills: true,
+            skillsCount: skillCount,
+            nextQuestion: nextQuestion,
+            allAnswered: false,
+            progress: { answered: 0, total: skillCount },
+            fileUri: fileUri,
+            fileMimeType: fileMimeType || "text/plain",
+          })
+        } catch (skillsError: any) {
+          console.error("Error extracting skills:", skillsError)
+          const errorMessage = skillsError?.message || "Unknown error occurred"
+          return NextResponse.json(
+            { error: `Failed to extract skills from resume: ${errorMessage}. Please try again.` },
+            { status: 500 }
+          )
+        }
+      } else if (normalizedMessage === "no" || normalizedMessage === "n") {
+        // User declined to continue
+        return NextResponse.json({
+          response: `## Thank You! 🙏\n\nThank you for using our resume review service. We appreciate you taking the time to submit your resume.\n\nIf you have any questions or need further assistance, please don't hesitate to reach out.\n\nBest of luck with your job search!`,
+        })
+      } else {
+        // User sent something other than yes/no - remind them
+        return NextResponse.json({
+          response: `I didn't understand your response. Please reply with **"yes"** to continue with the skill assessment interview, or **"no"** to decline.`,
+          awaitingInterviewConfirmation: true,
+          fileUri: fileUri || null,
+          fileMimeType: fileMimeType || null,
+        })
+      }
+    }
 
     // Handle skill answer submission (iterative Q&A)
     if (action === "submit_skill_answer" && existingSkills) {
@@ -434,8 +576,8 @@ export async function POST(request: NextRequest) {
         console.log("\n=== Starting Skills Analysis ===")
         console.log(`File URI: ${fileUri}`)
         console.log(`Skills to analyze: ${Object.keys(skills).length}`)
-        // Create analysis model - using Gemini 2.5 Pro for comprehensive analysis
-        const analysisModel = genAI.getGenerativeModel({ model: "gemini-2.5-pro" })
+        // Create analysis model - using Gemini 2.0 Flash for comprehensive analysis
+        const analysisModel = genAI.getGenerativeModel({ model: "gemini-2.0-flash-lite" })
         const analysisChat = analysisModel.startChat({
           history: [
             {
@@ -489,7 +631,7 @@ Return your analysis in the exact JSON format specified in the system prompt.`
           { text: analysisPrompt },
         ]
 
-        const analysisResult = await analysisChat.sendMessage(analysisParts)
+        const analysisResult = await sendMessageWithRetry(analysisChat, analysisParts)
         const analysisResponse = analysisResult.response.text()
 
         // Parse analysis JSON response using robust extraction
@@ -633,7 +775,7 @@ Return your analysis in the exact JSON format specified in the system prompt.`
       return NextResponse.json({ error: "Gemini API key not configured" }, { status: 500 })
     }
 
-    const model = genAI.getGenerativeModel({ model: "gemini-2.0-flash" })
+    const model = genAI.getGenerativeModel({ model: "gemini-2.0-flash-lite" })
 
     // Prepare message parts
     const parts: Array<{ text: string } | FileDataPart> = []
@@ -791,7 +933,10 @@ Return your analysis in the exact JSON format specified in the system prompt.`
       ],
     })
 
-    const result = await chat.sendMessage(parts)
+    const result = await sendMessageWithRetry(chat, parts)
+    if (!result || !result.response) {
+      throw new Error("Invalid response from Gemini API")
+    }
     const response = result.response.text()
 
     // Try to parse JSON response from LLM using robust extraction
@@ -841,68 +986,7 @@ ${analysisResult.formatting_issues?.length > 0
 
           return NextResponse.json({ response: feedbackMessage })
         } else {
-          // Score is at or above threshold - extract skills from resume
-          let skillsData = null
-
-          if (fileDataPart && fileMetadata) {
-            try {
-              // Create a new chat session for skills extraction
-              const skillsModel = genAI.getGenerativeModel({ model: "gemini-2.0-flash" })
-              const skillsChat = skillsModel.startChat({
-                history: [
-                  {
-                    role: "user",
-                    parts: [{ text: skillsExtractionPrompt }],
-                  },
-                  {
-                    role: "model",
-                    parts: [
-                      {
-                        text: "I understand. I will extract all skills from the resume and generate high-level assessment questions for each skill. I will return only valid JSON.",
-                      },
-                    ],
-                  },
-                ],
-              })
-
-              // Use the already uploaded file to extract skills
-              const skillsParts: Array<{ text: string } | FileDataPart> = [fileDataPart]
-              const skillsResult = await skillsChat.sendMessage(skillsParts)
-              const skillsResponse = skillsResult.response.text()
-
-              // Parse skills JSON response using robust extraction
-              const skillsJsonString = extractJSON(skillsResponse)
-              if (!skillsJsonString) {
-                throw new Error("Failed to extract JSON from skills response")
-              }
-
-              skillsData = JSON.parse(skillsJsonString)
-              console.log("Skills data extracted:", JSON.stringify(skillsData, null, 2))
-
-              // Validate skills structure
-              if (!skillsData.skills || typeof skillsData.skills !== "object") {
-                console.error("Invalid skills structure returned from API")
-                skillsData = null
-              } else {
-                // Log extracted skills with questions (answers are empty)
-                const skills = skillsData.skills
-                const skillNames = Object.keys(skills)
-                console.log(`\n=== Extracted ${skillNames.length} skills with questions ===`)
-                skillNames.forEach((skillName) => {
-                  console.log(`\n[${skillName}]`)
-                  console.log(`Question: ${skills[skillName].question}`)
-                  console.log(`Answer: ${skills[skillName].answer || "(empty - waiting for user input)"}`)
-                })
-                console.log("\n=== Skills ready for user Q&A ===\n")
-              }
-            } catch (skillsError) {
-              console.error("Error extracting skills:", skillsError)
-              // Continue without skills data if extraction fails
-              skillsData = null
-            }
-          }
-
-          // Score is at or above threshold - return success message
+          // Score is at or above threshold - ask user if they want to continue with interview
           let successMessage = `## Congratulations! Your Resume Passed the ATS Review
 
 Your resume scored **${atsScore}/100** on our ATS analysis, which meets our threshold for moving forward.
@@ -910,36 +994,28 @@ Your resume scored **${atsScore}/100** on our ATS analysis, which meets our thre
 **Score Explanation:**
 ${analysisResult.ats_score.explanation}
 
-Your resume demonstrates strong alignment with the job requirements. You can proceed with the next steps in the application process.
-
-If you'd like to further improve your resume, consider reviewing the optional feedback below, but it's not required to continue.
+Your resume demonstrates strong alignment with the job requirements.
 
 ---
 
 **Optional Feedback (for improvement):**
 
 **Strengths:**
-${analysisResult.feedback?.positive || "No specific feedback available."}`
+${analysisResult.feedback?.positive || "No specific feedback available."}
 
-          // Add skills questions section if skills were extracted
-          if (skillsData?.skills) {
-            const skillCount = Object.keys(skillsData.skills).length
-            successMessage += `\n\n---
+---
 
-## Skill Assessment
+## Continue with Skill Assessment Interview?
 
-We've identified **${skillCount} skill(s)** in your resume. I'll now ask you a few questions about each skill to better understand your experience.
+Would you like to proceed with a skill assessment interview? This will help us better understand your experience with the skills mentioned in your resume.
 
-Let's get started with the first question!`
-          }
+Please reply with **"yes"** to continue or **"no"** to decline.`
 
-          // Return response with skills data and file URI if available
+          // Return response asking for confirmation, include file URI for later use
           return NextResponse.json({
             response: successMessage,
-            skills: skillsData?.skills || null,
-            hasSkills: !!skillsData?.skills,
-            skillsCount: skillsData?.skills ? Object.keys(skillsData.skills).length : 0,
-            fileUri: fileMetadata?.uri || null, // Include file URI for later analysis
+            awaitingInterviewConfirmation: true,
+            fileUri: fileMetadata?.uri || null, // Include file URI for later skills extraction
             fileMimeType: fileDataPart?.fileData?.mimeType || "text/plain", // Include MIME type for later analysis
           })
         }
@@ -952,8 +1028,18 @@ Let's get started with the first question!`
 
     // If not a resume analysis response or parsing failed, return as-is
     return NextResponse.json({ response })
-  } catch (error) {
+  } catch (error: any) {
     console.error("Chat API error:", error)
-    return NextResponse.json({ error: "Failed to process your request. Please try again." }, { status: 500 })
+    console.error("Error details:", {
+      message: error?.message,
+      stack: error?.stack,
+      status: error?.status,
+      response: error?.response,
+    })
+    const errorMessage = error?.message || "Unknown error occurred"
+    return NextResponse.json(
+      { error: `Failed to process your request: ${errorMessage}. Please try again.` },
+      { status: 500 }
+    )
   }
 }

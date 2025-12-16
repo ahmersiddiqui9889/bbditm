@@ -263,6 +263,7 @@ export default function ChatBot() {
   const [fileMimeType, setFileMimeType] = useState<string | null>(null)
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [questionStartTime, setQuestionStartTime] = useState<number | null>(null)
+  const [awaitingInterviewConfirmation, setAwaitingInterviewConfirmation] = useState(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -446,6 +447,14 @@ export default function ChatBot() {
       if (userFile) {
         formData.append("file", userFile)
       }
+      // If we're awaiting interview confirmation, send the flag and file URI
+      if (awaitingInterviewConfirmation && fileUri) {
+        formData.append("awaitingInterviewConfirmation", "true")
+        formData.append("fileUri", fileUri)
+        if (fileMimeType) {
+          formData.append("fileMimeType", fileMimeType)
+        }
+      }
 
       const response = await fetch("/api/chat", {
         method: "POST",
@@ -453,7 +462,27 @@ export default function ChatBot() {
       })
 
       if (!response.ok) {
-        throw new Error(`API error: ${response.statusText}`)
+        // Surface API error details to the user instead of a generic status text
+        let errorDetail = response.statusText || "Request failed"
+        try {
+          const errorBody = await response.json()
+          if (errorBody?.error) {
+            errorDetail = errorBody.error
+          }
+        } catch {
+          // Ignore JSON parse errors and fall back to status text
+        }
+
+        console.error("API error:", errorDetail)
+        const errorMessage: Message = {
+          id: (Date.now() + 1).toString(),
+          type: "error",
+          content: `Sorry, I couldn't process your request: ${errorDetail}. Please try again.`,
+          timestamp: new Date(),
+        }
+        setMessages((prev) => [...prev, errorMessage])
+        setError(errorDetail)
+        return
       }
 
       const data = await response.json()
@@ -467,9 +496,25 @@ export default function ChatBot() {
 
       setMessages((prev) => [...prev, botMessage])
 
-      // Check if skills were returned (resume passed threshold)
+      // Check if we're awaiting interview confirmation
+      if (data.awaitingInterviewConfirmation) {
+        setAwaitingInterviewConfirmation(true)
+        // Store file URI and MIME type for later use
+        if (data.fileUri) {
+          setFileUri(data.fileUri)
+        }
+        if (data.fileMimeType) {
+          setFileMimeType(data.fileMimeType)
+        }
+      } else {
+        // Reset confirmation flag if not awaiting
+        setAwaitingInterviewConfirmation(false)
+      }
+
+      // Check if skills were returned (user confirmed interview)
       if (data.skills && data.hasSkills) {
         setSkills(data.skills)
+        setAwaitingInterviewConfirmation(false) // Reset flag since we got skills
         // Store file URI and MIME type for later analysis
         if (data.fileUri) {
           setFileUri(data.fileUri)
@@ -477,8 +522,14 @@ export default function ChatBot() {
         if (data.fileMimeType) {
           setFileMimeType(data.fileMimeType)
         }
-        // Automatically request the first question
-        await getNextQuestion(data.skills)
+        // If we have a next question, set it up
+        if (data.nextQuestion) {
+          setIsAnsweringSkill(true)
+          setCurrentQuestion(data.nextQuestion)
+        } else {
+          // Automatically request the first question
+          await getNextQuestion(data.skills)
+        }
       }
     } catch (error) {
       console.error("Error:", error)
